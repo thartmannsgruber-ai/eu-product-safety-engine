@@ -64,6 +64,7 @@ def run_daemon(poll_interval: int = 15, mail_check_interval: int = 120, max_runs
     runs = 0
 
     while True:
+        iter_start = time.monotonic()
         try:
             # 1. Telegram Updates verarbeiten (Button-Klicks & Chat-ID Erfassung)
             updates = bot.get_updates(offset=telegram_offset, timeout=poll_interval)
@@ -104,6 +105,9 @@ def run_daemon(poll_interval: int = 15, mail_check_interval: int = 120, max_runs
             if max_runs > 0 and runs >= max_runs:
                 logger.info(f"[DAEMON] max_runs={max_runs} erreicht. Beende Schleife.")
                 break
+
+            if not updates and (time.monotonic() - iter_start) < 1.0:
+                time.sleep(min(float(poll_interval), 5.0))
 
         except KeyboardInterrupt:
             logger.info("[DAEMON] Beende Daemon auf Nutzeranforderung.")
