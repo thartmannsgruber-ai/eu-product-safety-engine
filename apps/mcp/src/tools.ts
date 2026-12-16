@@ -21,6 +21,8 @@ import {
   classifyChildProduct,
   resolveIdentifier,
   type ResolvedIdentifier,
+  matchProductToAlert,
+  type ProductInput,
 } from '@productsafetyengine/core';
 import { sanitizeInput } from './sanitizer.js';
 
@@ -29,6 +31,30 @@ import { sanitizeInput } from './sanitizer.js';
  */
 export const NO_HIT_SAFETY_DISCLAIMER =
   'Kein Treffer bedeutet nicht, dass das Produkt sicher ist (viele Meldungen besitzen keine hinterlegte EAN).';
+
+// --------------------------------------------------------------------------- #
+// PLD (EU 2024/2853) Disclaimer – Software as product, strict liability
+// --------------------------------------------------------------------------- #
+
+/** PLD-Hinweis (deutsch). */
+export const PLD_DISCLAIMER_DE =
+  'Hinweis zur Produkthaftung (EU 2024/2853): Dieses Tool ist Software im Sinne der ' +
+  'EU-Produkthaftungsrichtlinie. Ein "kein Treffer"-Ergebnis bedeutet nicht, dass das Produkt sicher ist – ' +
+  'viele Safety-Gate-Meldungen besitzen keine hinterlegte EAN. Dieses Tool ersetzt keine rechtliche Pruefung.';
+
+/** PLD disclaimer (english). */
+export const PLD_DISCLAIMER_EN =
+  'Product Liability Directive (EU 2024/2853) notice: This tool is software under the EU Product Liability Directive. ' +
+  'A "no match" result does not mean the product is safe – many Safety Gate alerts have no EAN on file. ' +
+  'This tool does not replace legal advice.';
+
+/**
+ * Liefert den passenden PLD-Disclaimer anhand der query-Sprache (heuristisch: Umlaute = deutsch).
+ */
+function selectPldDisclaimer(query?: string | null): string {
+  if (!query) return PLD_DISCLAIMER_DE;
+  return /[äöüÄÖÜß]/.test(query) ? PLD_DISCLAIMER_DE : PLD_DISCLAIMER_EN;
+}
 
 /**
  * Hilfsklasse zur Verwaltung der aktiven Storage-Instanz eines MCP-Servers.
@@ -123,6 +149,11 @@ export const CheckEanSafetySchema = {
     .string()
     .optional()
     .describe('Optional alternative barcode alias parameter'),
+  include_disclaimer: z
+    .boolean()
+    .optional()
+    .default(true)
+    .describe('If true (default), appends the EU Product Liability Directive (EU 2024/2853) notice to the output.'),
 };
 
 export const SearchProductRecallsSchema = {
@@ -171,6 +202,11 @@ export const SearchProductRecallsSchema = {
     .min(0)
     .default(0)
     .describe('Pagination offset (default: 0)'),
+  include_disclaimer: z
+    .boolean()
+    .optional()
+    .default(true)
+    .describe('If true (default), appends the EU Product Liability Directive (EU 2024/2853) notice to the output.'),
 };
 
 export const GetChemicalRestrictionsSchema = {
@@ -235,12 +271,13 @@ export async function ensureDatabaseReady(storage: IAlertStorage): Promise<void>
 }
 
 export async function executeCheckEanSafety(
-  args: { ean?: string; barcode?: string },
+  args: { ean?: string; barcode?: string; include_disclaimer?: boolean },
   storage: IAlertStorage
 ) {
   await ensureDatabaseReady(storage);
   const rawCode = (args.ean ?? args.barcode ?? '').trim();
   const sanitized = rawCode ? sanitizeInput(rawCode, { maxLength: 100 }) : '';
+  const includeDisclaimer = args.include_disclaimer !== false;
 
   if (!sanitized) {
     return {
@@ -250,6 +287,7 @@ export async function executeCheckEanSafety(
           type: 'text' as const,
           text: JSON.stringify({
             error: 'EAN / Barcode must not be empty.',
+            ...(includeDisclaimer ? { disclaimer: PLD_DISCLAIMER_DE } : {}),
           }),
         },
       ],
@@ -258,6 +296,13 @@ export async function executeCheckEanSafety(
 
   const valid = isValidEan(sanitized);
   const matches = await storage.getByEan(sanitized);
+
+  // EAN-Treffer sind akuter Safety-Gate-Verdacht -> Rot / RED
+  const enriched = matches.map((alert) => ({
+    ...alert,
+    classification: 'Rot' as const,
+    severity: 'RED' as const,
+  }));
 
   if (matches.length === 0) {
     return {
@@ -271,6 +316,7 @@ export async function executeCheckEanSafety(
               ean: sanitized,
               isValidFormat: valid,
               disclaimer: NO_HIT_SAFETY_DISCLAIMER,
+              ...(includeDisclaimer ? { pld_disclaimer: selectPldDisclaimer('') } : {}),
               message: `Keine Treffer für EAN ${sanitized} in der EU Safety Gate (RAPEX) Datenbank. ${NO_HIT_SAFETY_DISCLAIMER}`,
               alerts: [],
             },
@@ -292,7 +338,8 @@ export async function executeCheckEanSafety(
             count: matches.length,
             ean: sanitized,
             isValidFormat: valid,
-            alerts: matches,
+            alerts: enriched,
+            ...(includeDisclaimer ? { disclaimer: PLD_DISCLAIMER_DE } : {}),
           },
           null,
           2
@@ -314,6 +361,7 @@ export async function executeSearchProductRecalls(
     country?: string;
     limit?: number;
     offset?: number;
+    include_disclaimer?: boolean;
   },
   storage: IAlertStorage
 ) {
@@ -328,6 +376,7 @@ export async function executeSearchProductRecalls(
   const sanitizedCountry = args.country ? sanitizeInput(args.country, { maxLength: 200 }) : undefined;
   const limit = args.limit ?? 20;
   const offset = args.offset ?? 0;
+  const includeDisclaimer = args.include_disclaimer !== false;
 
   const alerts = await storage.findAlerts({
     query: sanitizedQuery,
@@ -341,19 +390,39 @@ export async function executeSearchProductRecalls(
     offset,
   });
 
+  // GPSR Ampel-Status pro Alert ueber Fuzzy-Matcher (Name/Brand/Modell, ignoreMissingFields)
+  const productInput: ProductInput = {
+    name: sanitizedQuery,
+    brand: sanitizedBrand,
+    model: sanitizedModel,
+    category: sanitizedCategory,
+  };
+
+  const enriched = alerts.map((alert) => {
+    const match = matchProductToAlert(productInput, alert, { ignoreMissingFields: true });
+    return {
+      ...alert,
+      classification: match.classification,
+      severity: match.severity,
+      match_score: match.score,
+      match_reason: match.match_reason,
+    };
+  });
+
   return {
     content: [
       {
         type: 'text' as const,
         text: JSON.stringify(
           {
-            count: alerts.length,
+            count: enriched.length,
             limit,
             offset,
             query: sanitizedQuery ?? null,
             category: sanitizedCategory ?? null,
             brand: sanitizedBrand ?? null,
-            alerts,
+            alerts: enriched,
+            ...(includeDisclaimer ? { disclaimer: selectPldDisclaimer(sanitizedQuery) } : {}),
           },
           null,
           2

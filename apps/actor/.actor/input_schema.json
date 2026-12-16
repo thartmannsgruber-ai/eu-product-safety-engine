@@ -141,6 +141,13 @@
       "description": "If true, sends webhook notifications only when product safety recall matches are found. If false, dispatches a summary for every run.",
       "default": true,
       "editor": "checkbox"
+    },
+    "include_disclaimer": {
+      "title": "Include PLD Disclaimer",
+      "type": "boolean",
+      "description": "If true (default), appends the EU Product Liability Directive (EU 2024/2853) software-liability notice to the Actor output.",
+      "default": true,
+      "editor": "checkbox"
     }
   }
 }

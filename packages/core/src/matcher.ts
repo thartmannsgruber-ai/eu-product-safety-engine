@@ -40,6 +40,8 @@ export interface MatchOptions {
   weights?: Partial<MatchWeights>;
   redThreshold?: number; // default 0.85
   yellowThreshold?: number; // default 0.65
+  /** Wenn true: Felder mit Score 0 (fehlende Eingabewerte) werden ignoriert und die verbleibenden Gewichte normalisiert. */
+  ignoreMissingFields?: boolean;
 }
 
 export interface MatchBreakdown {
@@ -484,13 +486,37 @@ export function calculateConfidenceScore(
   brandScore: number,
   modelScore: number,
   categoryScore: number,
-  weights?: Partial<MatchWeights>
+  weights?: Partial<MatchWeights>,
+  ignoreMissingFields: boolean = false
 ): number {
   const w: MatchWeights = {
     brand: weights?.brand ?? DEFAULT_MATCH_WEIGHTS.brand,
     model: weights?.model ?? DEFAULT_MATCH_WEIGHTS.model,
     category: weights?.category ?? DEFAULT_MATCH_WEIGHTS.category,
   };
+
+  const ignoreMissing = ignoreMissingFields;
+
+  if (ignoreMissing) {
+    // Nur Felder mit non-zero Score gewichten; Gewichte auf die vorhandenen Felder normalisieren
+    let weightedSum = 0;
+    let totalWeight = 0;
+    if (brandScore > 0) {
+      weightedSum += w.brand * brandScore;
+      totalWeight += w.brand;
+    }
+    if (modelScore > 0) {
+      weightedSum += w.model * modelScore;
+      totalWeight += w.model;
+    }
+    if (categoryScore > 0) {
+      weightedSum += w.category * categoryScore;
+      totalWeight += w.category;
+    }
+    if (totalWeight === 0) return 0;
+    const clamped = Math.max(0.0, Math.min(1.0, weightedSum / totalWeight));
+    return Math.round(clamped * 10000) / 10000;
+  }
 
   const rawScore = w.brand * brandScore + w.model * modelScore + w.category * categoryScore;
   const clamped = Math.max(0.0, Math.min(1.0, rawScore));
@@ -622,7 +648,8 @@ export function matchProductToAlert(
     brandScore,
     modelResult.score,
     categoryScore,
-    options?.weights
+    options?.weights,
+    options?.ignoreMissingFields ?? false,
   );
 
   const classification = classifyScore(score, redThresh, yellowThresh);

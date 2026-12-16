@@ -17,6 +17,9 @@ import {
   classifyChildProduct,
   resolveIdentifier,
   type AsinEanProvider,
+  findMatchesForProduct,
+  type ProductInput,
+  type MatchResult,
 } from '@productsafetyengine/core';
 import { syncSafetyGate, type ComplianceFetcher } from '@productsafetyengine/fetcher';
 import {
@@ -35,6 +38,27 @@ import {
   type WebhookLog,
   redactSecret,
 } from './notify.js';
+
+// --------------------------------------------------------------------------- #
+// PLD (EU 2024/2853) Disclaimer – Software as product, strict liability
+// --------------------------------------------------------------------------- #
+
+/** PLD-Hinweis (deutsch) – wird an Actor-Output angehängt wenn include_disclaimer=true. */
+export const PLD_DISCLAIMER_DE =
+  'Hinweis zur Produkthaftung (EU 2024/2853): Dieses Tool ist Software im Sinne der ' +
+  'EU-Produkthaftungsrichtlinie. Ein "kein Treffer"-Ergebnis bedeutet nicht, dass das Produkt sicher ist – ' +
+  'viele Safety-Gate-Meldungen besitzen keine hinterlegte EAN. Dieses Tool ersetzt keine rechtliche Pruefung.';
+
+/** PLD disclaimer (english). */
+export const PLD_DISCLAIMER_EN =
+  'Product Liability Directive (EU 2024/2853) notice: This tool is software under the EU Product Liability Directive. ' +
+  'A "no match" result does not mean the product is safe – many Safety Gate alerts have no EAN on file. ' +
+  'This tool does not replace legal advice.';
+
+/**
+ * Engine version for audit-trail snapshots (PLD: provable data snapshot version).
+ */
+export const ENGINE_VERSION = '1.0.0-gpsr-pld';
 
 /**
  * Helper to normalize strings for alias resolution (empty string -> undefined).
@@ -157,6 +181,14 @@ export const ActorInputObjectSchema = z.object({
     .transform((val) => (val && val.length > 0 ? val : undefined)),
   webhookOnlyOnMatch: z.preprocess((val) => {
     if (val === undefined || val === null) return undefined;
+    if (typeof val === 'string') {
+      if (val === 'false' || val === '0') return false;
+      if (val === 'true' || val === '1') return true;
+    }
+    return Boolean(val);
+  }, z.boolean().default(true)),
+  include_disclaimer: z.preprocess((val) => {
+    if (val === undefined || val === null) return true;
     if (typeof val === 'string') {
       if (val === 'false' || val === '0') return false;
       if (val === 'true' || val === '1') return true;
@@ -309,6 +341,7 @@ const baseActorInputSchema = z
     webhookFormat: data.webhookFormat,
     webhookSecret: data.webhookSecret,
     webhookOnlyOnMatch: data.webhookOnlyOnMatch,
+    include_disclaimer: data.include_disclaimer,
   }));
 
 export const ActorInputSchema = Object.assign(baseActorInputSchema, {
@@ -357,6 +390,13 @@ export interface ActorRunResult {
   batchReport?: BatchReport;
   webhookLog?: WebhookLog;
   error?: string;
+  audit_snapshot?: {
+    data_date: string;
+    data_source: string;
+    timestamp: string;
+    engine_version: string;
+  };
+  disclaimer?: string;
 }
 
 /**
@@ -575,6 +615,65 @@ export async function runActor(
     });
   }
 
+  // 1.5. Fuzzy Matching Fallback: Name/Brand/Modell bei keinem EAN-Treffer (GPSR)
+  // Viele Safety-Gate-Meldungen haben keine EAN -> Produktname/Marken-Matching als Fallback
+  if (
+    matchedAlerts.length === 0 &&
+    (input.query || input.category) &&
+    !input.csvContent &&
+    !input.csvUrl
+  ) {
+    const fuzzyAlerts = await storage.findAlerts({
+      category: input.category,
+      query: input.query,
+      limit: input.maxItems,
+    });
+
+    const productInput: ProductInput = {
+      name: input.query,
+      category: input.category,
+    };
+
+    const matches = findMatchesForProduct(productInput, fuzzyAlerts, {
+      minScore: 0.65, // Gelb-Schwelle: nur potenzielle Treffer zurueckgeben
+      limit: input.maxItems,
+      ignoreMissingFields: true, // Fehlende Brand/Category-Felder nicht mit 0 gewichten (GPSR-Fallback)
+    });
+
+    for (const match of matches) {
+      if (match.matched && match.alert) {
+        const alertRecord = match.alert as AlertRecord;
+        if (!seenAlertNumbers.has(alertRecord.alert_number)) {
+          seenAlertNumbers.add(alertRecord.alert_number);
+          const enriched: EnrichedAlertItem = {
+            ...alertRecord,
+            input_identifier: input.query ?? input.category ?? '',
+            input_kind: 'fuzzy',
+            resolution_method: 'name_brand_model',
+            classification: match.classification,
+            severity: match.severity,
+            match_score: match.score,
+            match_reason: match.match_reason,
+          };
+          matchedAlerts.push(enriched);
+
+          // Pay-Per-Event: 'alert-returned' fuer jeden zurueckgegebenen Alert
+          emitter.emitAlertReturned({
+            alertNumber: alertRecord.alert_number,
+            product: alertRecord.product,
+            brand: alertRecord.brand,
+            category: alertRecord.category,
+            riskType: alertRecord.risk_type,
+          });
+
+          if (matchedAlerts.length >= input.maxItems) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
   // 2. Filter nach ASINs und Amazon-URLs (F08: resolveIdentifier)
   const identifiersToResolve: Array<{ raw: string; source: 'asin' | 'amazon_url' }> = [];
   if (input.asins && Array.isArray(input.asins)) {
@@ -743,7 +842,14 @@ export async function runActor(
     await pushApifyData(datasetItems);
   }
 
-  // 8. RUN_SUMMARY im Key-Value-Store festhalten
+  // 8. RUN_SUMMARY im Key-Value-Store festhalten (mit PLD audit snapshot)
+  const auditSnapshot = {
+    data_date: '',
+    data_source: 'fixtures/safety_gate_2026_45.xml',
+    timestamp: new Date().toISOString(),
+    engine_version: ENGINE_VERSION,
+  };
+
   await setApifyKeyValue(
     'RUN_SUMMARY',
     {
@@ -751,9 +857,36 @@ export async function runActor(
       totalItems: matchedAlerts.length,
       ppeEventsTriggered: emitter.getTotalEvents(),
       totalCostUsd: emitter.calculateEstimatedCost(),
+      audit_snapshot: auditSnapshot,
     },
     options.keyValueStore
   );
+
+  // 8.5. PLD Audit-Trail: writeAuditLog in persistent Storage schreiben
+  try {
+    await storage.writeAuditLog({
+      lead_email: undefined,
+      company: undefined,
+      country: undefined,
+      skus_checked: matchedAlerts.length,
+      hits: matchedAlerts.filter((a) => a.classification === 'Rot' || a.classification === 'Gelb').length,
+      data_date: auditSnapshot.data_date,
+      data_source: auditSnapshot.data_source,
+      engine_version: auditSnapshot.engine_version,
+      timestamp: auditSnapshot.timestamp,
+      result_summary: JSON.stringify({
+        total_checked: matchedAlerts.length,
+        total_hits: matchedAlerts.filter((a) => a.classification === 'Rot' || a.classification === 'Gelb').length,
+        event_summary: emitter.getEventCounts(),
+        total_cost_usd: emitter.calculateEstimatedCost(),
+      }),
+    });
+  } catch (auditErr) {
+    // Audit-Log darf den Actor-Lauf nicht abbrechen
+    if (process.env.NODE_ENV !== 'test') {
+      console.warn(`[Actor] writeAuditLog failed: ${auditErr}`);
+    }
+  }
 
   // 9. Webhook-Benachrichtigung am Ende des Runs (F10)
   let webhookLog: WebhookLog | undefined;
@@ -781,6 +914,12 @@ export async function runActor(
     }
   }
 
+  const disclaimer = (input as ActorInput & { include_disclaimer?: boolean }).include_disclaimer !== false
+    ? (typeof input.query === 'string' && /^[a-zA-ZÀ-ÿ\s]+$/.test(input.query) && !input.query.match(/[äöüÄÖÜß]/)
+        ? PLD_DISCLAIMER_EN
+        : PLD_DISCLAIMER_DE)
+    : undefined;
+
   return {
     items: matchedAlerts,
     totalCount: matchedAlerts.length,
@@ -791,5 +930,7 @@ export async function runActor(
     ppeEventsTriggered: emitter.getTotalEvents(),
     batchReport,
     webhookLog,
+    audit_snapshot: auditSnapshot,
+    disclaimer,
   };
 }

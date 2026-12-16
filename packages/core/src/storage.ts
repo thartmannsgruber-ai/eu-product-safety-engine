@@ -50,6 +50,24 @@ export interface WeeklyAlertsOptions {
 }
 
 /**
+ * Audit log entry written for every actor run / compliance check.
+ * PLD (EU 2024/2853) requires provable evidence of *when* a product was
+ * checked against *which* Safety Gate data snapshot.
+ */
+export interface AuditLogEntry {
+  lead_email?: string;
+  company?: string;
+  country?: string;
+  skus_checked: number;
+  hits: number;
+  data_date: string;
+  data_source: string;
+  engine_version: string;
+  timestamp: string;
+  result_summary: string; // JSON
+}
+
+/**
  * Generic storage interface for ProductSafetyEngine alerts.
  */
 export interface IAlertStorage {
@@ -93,6 +111,12 @@ export interface IAlertStorage {
    * Closes database handles or releases underlying resources.
    */
   close(): Promise<void> | void;
+
+  /**
+   * Writes a PLD audit-log entry for a completed compliance check run.
+   * Non-destructive: creates the audit_log table if missing (SQLite).
+   */
+  writeAuditLog(entry: AuditLogEntry): Promise<void>;
 }
 
 /**
@@ -446,6 +470,10 @@ export class MemoryAlertStorage implements IAlertStorage {
     this.eanIndex.clear();
   }
 
+  async writeAuditLog(_entry: AuditLogEntry): Promise<void> {
+    // No-op stub for in-memory storage (no persistent audit trail).
+  }
+
   close(): void {
     // No-op for in-memory storage
   }
@@ -570,6 +598,22 @@ export class SqliteAlertStorage implements IAlertStorage {
       CREATE INDEX IF NOT EXISTS idx_alerts_week ON alerts(week);
       CREATE INDEX IF NOT EXISTS idx_alerts_publication_date ON alerts(publication_date);
       CREATE INDEX IF NOT EXISTS idx_alerts_year_week ON alerts(year, week);
+
+      CREATE TABLE IF NOT EXISTS audit_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lead_email TEXT,
+        company TEXT,
+        country TEXT,
+        skus_checked INTEGER DEFAULT 0,
+        hits INTEGER DEFAULT 0,
+        data_date TEXT,
+        data_source TEXT,
+        engine_version TEXT,
+        timestamp TEXT DEFAULT (datetime('now')),
+        result_summary TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_lead_email ON audit_log(lead_email);
+      CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);
     `);
   }
 
@@ -955,6 +999,30 @@ export class SqliteAlertStorage implements IAlertStorage {
 
   async clear(): Promise<void> {
     this.db.exec('DELETE FROM alert_eans; DELETE FROM alerts;');
+  }
+
+  async writeAuditLog(entry: AuditLogEntry): Promise<void> {
+    this.db
+      .prepare(
+        `
+      INSERT INTO audit_log (
+        lead_email, company, country, skus_checked, hits,
+        data_date, data_source, engine_version, timestamp, result_summary
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      )
+      .run(
+        entry.lead_email ?? null,
+        entry.company ?? null,
+        entry.country ?? null,
+        entry.skus_checked,
+        entry.hits,
+        entry.data_date,
+        entry.data_source,
+        entry.engine_version,
+        entry.timestamp,
+        entry.result_summary,
+      );
   }
 
   close(): void {

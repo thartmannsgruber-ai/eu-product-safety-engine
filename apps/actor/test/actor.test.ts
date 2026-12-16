@@ -790,9 +790,9 @@ describe('F07: Apify Actor Struktur & Konfiguration', () => {
       const parsedKeys = Object.keys(defaultParsed).sort();
       expect(parsedKeys).toEqual(jsonFields);
 
-      // Sicherstellen, dass genau 18 Felder definiert sind
-      expect(jsonFields).toHaveLength(18);
-      expect(zodShapeKeys).toHaveLength(18);
+      // Sicherstellen, dass genau 19 Felder definiert sind (inkl. include_disclaimer)
+      expect(jsonFields).toHaveLength(19);
+      expect(zodShapeKeys).toHaveLength(19);
     });
 
     it('Akzeptanzkriterium 4: Alle bestehenden Actor-Tests bleiben grün und alte Inputs parsen unverändert', () => {
